@@ -1,0 +1,45 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.hypothesis/
+.ruff_cache/
+*.egg-info/
+.venv/
+venv/
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Private credentials and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Logs and generated reports
+*.log
+htmlcov/
+.coverage
+.coverage.*
+
+# Build artifacts
+build/
+dist/
+
+# Python package metadata
+*.egg-info/
+
+# Legacy duplicate workspace
+/omnirush.ai/
+
+# Legacy OmniRush agent state and chat attachments
+/.opencode/
+
+
+# Legacy OmniRush configuration
+/opencode.jsonc
+
+# Original archive (extracted documents are tracked)
+/docs/proposals/AegisAI_A2_D1_Owner_Review.zip

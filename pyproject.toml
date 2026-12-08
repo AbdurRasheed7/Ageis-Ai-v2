@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools==75.8.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aegisai"
+version = "0.1.0"
+description = "AegisAI assurance, security, and autonomous action-control platform"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "pydantic==2.10.6",
+]
+
+[project.optional-dependencies]
+test = [
+    "hypothesis==6.125.3",
+    "pytest==8.3.4",
+    "ruff==0.9.10",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
