@@ -36,3 +36,7 @@ class MigrationError(PersistenceError):
 
 class InvalidPersistedRecordError(PersistenceError):
     """A persisted JSON record cannot be safely decoded or validated."""
+
+
+class NestedTransactionError(PersistenceError):
+    """A transaction was requested while the same thread already holds one on this database."""

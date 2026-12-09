@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from threading import RLock
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -44,6 +45,7 @@ from .errors import (
     IdempotencyConflictError,
     InvalidPersistedRecordError,
     MigrationError,
+    NestedTransactionError,
     PersistenceError,
     StaleUpdateError,
     UniqueConstraintError,
@@ -395,7 +397,55 @@ MIGRATIONS: dict[int, str] = {
 }
 
 
+_CROSS_THREAD_EXIT = (
+    "SQLite transaction context was exited on a thread that did not enter it; "
+    "its work was rolled back, the database lock was not released, and this "
+    "database instance may remain unusable"
+)
+
+
 class SQLiteDatabase:
+    """SQLite persistence over one shared connection.
+
+    Thread-safety contract. The guarantees below cover transactions opened through
+    ``SQLiteDatabase.transaction()`` and nothing else:
+
+    * One instance may be shared across threads. Transactions opened through
+      ``transaction()`` are serialized by a per-instance lock, so one such transaction
+      cannot roll back, commit or absorb the work of another.
+    * Waiting: a thread waits at most ``busy_timeout_ms`` for the per-instance lock,
+      then gets ``PersistenceError("database busy")``. Once it holds the lock,
+      ``BEGIN IMMEDIATE`` may wait up to ``busy_timeout_ms`` again for SQLite's file
+      lock if another instance or process is writing, and then fails with
+      ``PersistenceError("SQLite transaction could not begin")``. The worst case is
+      therefore about twice ``busy_timeout_ms``. SQLite's own busy timeout is fixed
+      when the connection opens; changing ``busy_timeout_ms`` afterwards changes only
+      the lock wait.
+    * Nested transactions on the same instance are rejected with
+      ``NestedTransactionError`` before the connection is touched, so the outer
+      transaction is left intact. ``close()`` inside the caller's own transaction is
+      rejected the same way, and from other threads it waits like a transaction.
+    * Async code must not hold a transaction across an ``await``; a second coroutine
+      on the same thread would be rejected as nested.
+
+    Caller obligations. These are not enforced, and breaking them voids the
+    guarantees above:
+
+    * The repositories object yielded by ``transaction()``, and its ``connection``,
+      must not escape the ``with`` block. Using them afterwards runs statements outside
+      the lock, where they can join, or be discarded with, another caller's
+      transaction.
+    * Never issue raw ``BEGIN``, ``COMMIT`` or ``ROLLBACK`` through the exposed
+      connection. ``transaction()`` detects a transaction that ended early only at
+      commit time, and cannot undo work a raw ``COMMIT`` has already made durable.
+    * A transaction context must be entered and exited on the same thread. Exiting it
+      on another thread raises ``PersistenceError``; its work is rolled back, not
+      committed. The lock stays held by the entering thread, which only that thread
+      could release, so this instance may remain unusable afterwards: later
+      transactions and ``close()`` get ``PersistenceError("database busy")``. Nothing
+      recovers the lock.
+    """
+
     def __init__(
         self,
         path: str | Path,
@@ -403,9 +453,15 @@ class SQLiteDatabase:
         busy_timeout_ms: int = 5_000,
         before_commit: Callable[[], None] | None = None,
     ) -> None:
+        if busy_timeout_ms < 0:
+            raise ValueError("busy_timeout_ms must be zero or a positive number of milliseconds")
         self.path = str(path)
         self.busy_timeout_ms = busy_timeout_ms
         self.before_commit = before_commit
+        # An RLock records its owner inside acquire() itself, so cleanup can tell
+        # whether this thread holds it even if an exception arrives immediately after
+        # acquisition. Re-entry is never used: nesting is rejected before acquiring.
+        self._transaction_lock = threading.RLock()
         with _DATABASE_INIT_LOCK:
             self._connection = self._connect()
             self._migrate()
@@ -523,28 +579,85 @@ class SQLiteDatabase:
         if not {"idx_execution_invocation_token", "idx_execution_scoped_idempotency"} <= indexes:
             raise MigrationError("migration 4 did not create execution uniqueness indexes")
 
+    def _holds_lock(self) -> bool:
+        # RLock._is_owned() is the ownership test threading.Condition relies on.
+        return self._transaction_lock._is_owned()  # type: ignore[attr-defined]
+
+    def _acquire_inside_cleanup(self) -> None:
+        """Wait for the lock. Callers invoke this inside ``try`` and call ``_release_if_held``
+        in its ``finally``, so an exception raised at any point after acquisition still
+        releases the lock, and exactly once."""
+        if not self._transaction_lock.acquire(timeout=self.busy_timeout_ms / 1000):
+            raise PersistenceError("database busy")
+
+    def _release_if_held(self) -> bool:
+        """Release the lock if this thread owns it; return whether it did."""
+        if self._holds_lock():
+            self._transaction_lock.release()
+            return True
+        return False
+
     @contextmanager
     def transaction(self, before_commit: Callable[[], None] | None = None) -> Iterator["SQLiteRepositories"]:
-        repositories = SQLiteRepositories(self._connection)
+        # Rejection of nesting and lock waits happen before the connection is touched.
+        # This check must stay before the try below. Its finally releases whatever lock
+        # this thread owns, so a rejected nested call that reached it would release the
+        # outer transaction's lock.
+        if self._holds_lock():
+            raise NestedTransactionError("nested transaction on the same database")
+        # Diagnostic only: release is decided by ownership, never by this flag, so an
+        # interrupt between acquire() returning and the flag being set cannot leak the lock.
+        acquired = False
+        cross_thread_reported = False
         try:
-            self._connection.execute("BEGIN IMMEDIATE")
-            yield repositories
-            if self.before_commit is not None:
-                self.before_commit()
-            if before_commit is not None:
-                before_commit()
-            self._connection.commit()
-        except Exception as error:
+            self._acquire_inside_cleanup()
+            acquired = True
+            repositories = SQLiteRepositories(self._connection)
             try:
-                self._connection.rollback()
-            except sqlite3.Error:
-                pass
-            if isinstance(error, PersistenceError):
-                raise
-            raise PersistenceError("SQLite transaction rolled back") from error
+                self._connection.execute("BEGIN IMMEDIATE")
+            except sqlite3.Error as error:
+                # Our transaction never began, so there is nothing of ours to roll back.
+                raise PersistenceError("SQLite transaction could not begin") from error
+            try:
+                yield repositories
+                if not self._holds_lock():
+                    # Exited on a thread that does not own this transaction: never commit.
+                    cross_thread_reported = True
+                    raise PersistenceError(_CROSS_THREAD_EXIT)
+                if self.before_commit is not None:
+                    self.before_commit()
+                if before_commit is not None:
+                    before_commit()
+                if not self._connection.in_transaction:
+                    raise PersistenceError("SQLite transaction ended before commit")
+                self._connection.commit()
+            except BaseException as error:
+                try:
+                    if self._connection.in_transaction:
+                        self._connection.rollback()
+                except sqlite3.Error:
+                    pass
+                if not isinstance(error, Exception) or isinstance(error, PersistenceError):
+                    raise
+                raise PersistenceError("SQLite transaction rolled back") from error
+        finally:
+            released = self._release_if_held()
+            if acquired and not released and not cross_thread_reported:
+                # Exited on another thread with an exception in flight. A non-owner cannot
+                # release an RLock, so the lock is left held; report it, never hide it.
+                raise PersistenceError(_CROSS_THREAD_EXIT)
 
     def close(self) -> None:
-        self._connection.close()
+        # Never close the connection underneath an open transaction.
+        # This check must stay before the try below, for the same reason as in
+        # transaction(): its finally would release the open transaction's lock.
+        if self._holds_lock():
+            raise NestedTransactionError("close() called inside this thread's own transaction")
+        try:
+            self._acquire_inside_cleanup()
+            self._connection.close()
+        finally:
+            self._release_if_held()
 
     def __enter__(self) -> "SQLiteDatabase":
         return self
